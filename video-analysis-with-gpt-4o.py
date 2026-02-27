@@ -4,369 +4,395 @@ import cv2
 import os
 import time
 import json
-from dotenv import load_dotenv
-from moviepy.video.io.ffmpeg_tools import ffmpeg_extract_subclip
-from moviepy.editor import VideoFileClip
-from openai import AzureOpenAI
 import base64
+from dotenv import load_dotenv
+
+from moviepy.video.io.ffmpeg_tools import ffmpeg_extract_subclip
 import yt_dlp
 from yt_dlp.utils import download_range_func
 
-# Default configuration
-SEGMENT_DURATION = 20 # In seconds, Set to 0 to not split the video
-SYSTEM_PROMPT = "You are a helpful assistant that describes in detail a video. Response in the same language than the transcription."
-USER_PROMPT = "These are the frames from the video."
-DEFAULT_TEMPERATURE = 0.5
-RESIZE_OF_FRAMES = 2
-SECONDS_PER_FRAME = 30
+from openai import AzureOpenAI
 
+# -------------------------
+# Default configuration
+# -------------------------
+SEGMENT_DURATION = 20  # seconds. Set to 0 to not split
+SYSTEM_PROMPT_DEFAULT = (
+    "You are an expert on Video Analysis. You will be shown a series of images from a video. "
+    "Describe what is happening in the video, including the objects, actions, and any other relevant details. "
+    "Be as specific and detailed as possible."
+)
+USER_PROMPT_DEFAULT = "These are the frames from the video."
+DEFAULT_TEMPERATURE = 0.2
+RESIZE_OF_FRAMES = 2         # 0 means no resize
+SECONDS_PER_FRAME = 1.0      # sampling rate
+
+
+# -------------------------
 # Load configuration
+# -------------------------
 load_dotenv(override=True)
 
-# Configuration of OpenAI GPT-4o
 aoai_endpoint = os.environ["AZURE_OPENAI_ENDPOINT"]
 aoai_apikey = os.environ["AZURE_OPENAI_API_KEY"]
 aoai_apiversion = os.environ["AZURE_OPENAI_API_VERSION"]
-aoai_model_name = os.environ["AZURE_OPENAI_DEPLOYMENT_NAME"]
-system_prompt = os.environ.get("SYSTEM_PROMPT", "You are an expert on Video Analysis. You will be shown a series of images from a video. Describe what is happening in the video, including the objects, actions, and any other relevant details. Be as specific and detailed as possible.")
-print(f'aoai_endpoint: {aoai_endpoint}, aoai_model_name: {aoai_model_name}')
-# Create AOAI client for answer generation
+aoai_deployment = os.environ["AZURE_OPENAI_DEPLOYMENT_NAME"]
+
+system_prompt_env = os.environ.get("SYSTEM_PROMPT", SYSTEM_PROMPT_DEFAULT)
+
+print(f"aoai_endpoint: {aoai_endpoint}, aoai_deployment: {aoai_deployment}")
+
 aoai_client = AzureOpenAI(
-    azure_deployment=aoai_model_name,
-    api_version=aoai_apiversion, #'2024-02-15-preview',
+    api_version=aoai_apiversion,
     azure_endpoint=aoai_endpoint,
     api_key=aoai_apikey
 )
 
-# Configuration of Whisper
-whisper_endpoint = os.environ["WHISPER_ENDPOINT"]
-whisper_apikey = os.environ["WHISPER_API_KEY"]
-whisper_apiversion = os.environ["WHISPER_API_VERSION"]
-whisper_model_name = os.environ["WHISPER_DEPLOYMENT_NAME"]
-# Create AOAI client for whisper
-whisper_client = AzureOpenAI(
-    api_version=whisper_apiversion,
-    azure_endpoint=whisper_endpoint,
-    api_key=whisper_apikey
-)
+# -------------------------
+# Helpers
+# -------------------------
+def process_video(video_path, seconds_per_frame=SECONDS_PER_FRAME, resize=RESIZE_OF_FRAMES, output_dir=None):
+    """
+    Extract frames from a local video and return them as base64 JPG strings.
+    - seconds_per_frame: sample one frame every N seconds (can be float)
+    - resize: integer ratio (2 means half size). 0 means no resize.
+    - output_dir: if not None, frames are saved there
+    """
+    base64_frames = []
 
-# Function to encode a local video into frames
-def process_video(video_path, seconds_per_frame=SECONDS_PER_FRAME, resize=RESIZE_OF_FRAMES, output_dir='', temperature = DEFAULT_TEMPERATURE):
-    base64Frames = []
-
-    # Prepare the video analysis
     video = cv2.VideoCapture(video_path)
+    if not video.isOpened():
+        raise RuntimeError(f"Could not open video: {video_path}")
+
     total_frames = int(video.get(cv2.CAP_PROP_FRAME_COUNT))
-    fps = video.get(cv2.CAP_PROP_FPS)
-    frames_to_skip = int(fps * seconds_per_frame)
-    curr_frame=0
+    fps = float(video.get(cv2.CAP_PROP_FPS) or 0)
 
-    # Prepare to write the frames to disk
-    if output_dir != '': # if we want to write the frame to disk
-        output_dir = 'frames'
+    if fps <= 0:
+        # fallback: assume 25 fps if unknown
+        fps = 25.0
+
+    frames_to_skip = max(1, int(round(fps * float(seconds_per_frame))))
+    curr_frame = 0
+
+    # Prepare output folder if saving frames
+    frame_count = 1
+    if output_dir:
         os.makedirs(output_dir, exist_ok=True)
-        frame_count = 1
 
-    # Loop through the video and extract frames at specified sampling rate
-    while curr_frame < total_frames - 1:
+    while curr_frame < total_frames:
         video.set(cv2.CAP_PROP_POS_FRAMES, curr_frame)
         success, frame = video.read()
         if not success:
             break
 
-        # Resize the frame to save tokens and get faster answer from the model. If resize==0 don't resize
-        if resize != 0:
-            height, width, _ = frame.shape
-            frame = cv2.resize(frame, (width // resize, height // resize))
+        if resize and int(resize) > 0:
+            h, w, _ = frame.shape
+            frame = cv2.resize(frame, (max(1, w // int(resize)), max(1, h // int(resize))))
 
-        _, buffer = cv2.imencode(".jpg", frame)
+        ok, buffer = cv2.imencode(".jpg", frame)
+        if not ok:
+            curr_frame += frames_to_skip
+            continue
 
-        # Save frame as JPG file
-        if output_dir != '': # if we want to write the frame to disk
-            frame_filename = os.path.join(output_dir, f"{os.path.splitext(os.path.basename(video_path))[0]}_frame_{frame_count}.jpg")
-            print(f'Saving frame {frame_filename}')
+        if output_dir:
+            frame_filename = os.path.join(
+                output_dir,
+                f"{os.path.splitext(os.path.basename(video_path))[0]}_frame_{frame_count}.jpg"
+            )
             with open(frame_filename, "wb") as f:
-                f.write(buffer)            
+                f.write(buffer)
             frame_count += 1
 
-        base64Frames.append(base64.b64encode(buffer).decode("utf-8"))
+        base64_frames.append(base64.b64encode(buffer).decode("utf-8"))
         curr_frame += frames_to_skip
+
     video.release()
-    print(f"Extracted {len(base64Frames)} frames")
-    
-    return base64Frames
+    print(f"Extracted {len(base64_frames)} frames from {video_path}")
+    return base64_frames
 
-# Function to transcript the audio from the local video with Whisper
-def process_audio(video_path):
 
-    transcription_text = ''
+def analyze_video(base64_frames, system_prompt, user_prompt, temperature, max_tokens=2048):
+    """
+    Send frames to Azure OpenAI and return text description.
+    """
     try:
-        base_video_path, _ = os.path.splitext(video_path)
-        audio_path = f"{base_video_path}.mp3"
-        clip = VideoFileClip(video_path)
-        clip.audio.write_audiofile(audio_path, bitrate="32k")
-        clip.audio.close()
-        clip.close()
-        print(f"Extracted audio to {audio_path}")
-
-        # Transcribe the audio
-        transcription = whisper_client.audio.transcriptions.create(
-            model=whisper_model_name,
-            file=open(audio_path, "rb"),
+        response = aoai_client.chat.completions.create(
+            model=aoai_deployment,  # this is your Azure deployment name
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        *[
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": f"data:image/jpg;base64,{b64}",
+                                    "detail": "auto"
+                                }
+                            }
+                            for b64 in base64_frames
+                        ]
+                    ],
+                },
+            ],
+            temperature=float(temperature),
+            max_tokens=int(max_tokens),
         )
-        transcription_text = transcription.text
-        print("Transcript: ", transcription_text + "\n\n")
-    except Exception as ex:
-        print(f'ERROR: {ex}')
-        transcription_text = ''
 
-    return transcription_text
-
-# Function to analyze the video with GPT-4o
-def analyze_video(base64frames, system_prompt, user_prompt, transcription, temperature):
-    print(f'SYSTEM PROMPT: [{system_prompt}]')
-    print(f'USER PROMPT:   [{user_prompt}]')
-
-    try:
-        if transcription: # Include the audio transcription
-            response = aoai_client.chat.completions.create(
-                model=aoai_model_name,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                    {"role": "user", "content": [
-                        *map(lambda x: {"type": "image_url", "image_url": {"url": f'data:image/jpg;base64,{x}', "detail": "auto"}}, base64frames),
-                        {"type": "text", "text": f"The audio transcription is: {transcription if isinstance(transcription, str) else transcription.text}"}
-                    ]}
-                ],
-                temperature=temperature,
-                max_tokens=4096
-            )
-        else: # Without the audio transcription
-            response = aoai_client.chat.completions.create(
-                model=aoai_model_name,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                    {"role": "user", "content": [
-                        *map(lambda x: {"type": "image_url", "image_url": {"url": f'data:image/jpg;base64,{x}', "detail": "auto"}}, base64frames),
-                    ]}
-                ],
-                temperature=0.5,
-                max_tokens=4096
-            )
-
+        # Safer extraction
         json_response = json.loads(response.model_dump_json())
-        response = json_response['choices'][0]['message']['content']
+        return json_response["choices"][0]["message"]["content"]
 
     except Exception as ex:
-        print(f'ERROR: {ex}')
-        response = f'ERROR: {ex}'
+        return f"ERROR: {ex}"
 
-    return response
 
-# Split the video in segments of N seconds (by default 3 minutes). If segment_length is 0 the full video is processed
 def split_video(video_path, output_dir, segment_length=180):
+    """
+    Split video into N-second segments. If segment_length == 0, do not split.
+    Yields segment file paths.
+    """
     cap = cv2.VideoCapture(video_path)
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    duration = total_frames / fps
-    
-    if segment_length == 0: # Do not split
-        segment_length = int(duration)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open video: {video_path}")
 
-    for start_time in range(0, int(duration), segment_length):
-        end_time = min(start_time + segment_length, duration)
-        output_file = os.path.join(output_dir, f'{os.path.splitext(os.path.basename(video_path))[0]}_segment_{start_time}-{end_time}_secs.mp4')
+    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
+
+    duration = total_frames / fps
+
+    if segment_length == 0:
+        segment_length = int(duration) if duration > 0 else 1
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    for start_time in range(0, int(duration), int(segment_length)):
+        end_time = min(start_time + int(segment_length), duration)
+        output_file = os.path.join(
+            output_dir,
+            f"{os.path.splitext(os.path.basename(video_path))[0]}_segment_{start_time}-{int(end_time)}_secs.mp4"
+        )
         ffmpeg_extract_subclip(video_path, start_time, end_time, targetname=output_file)
         yield output_file
 
-# Process the video
-def execute_video_processing(st, segment_path, system_prompt, user_prompt, temperature):
-    # Show the video on the screen
-    st.write(f"Video: {segment_path}:")
+
+def download_youtube_segment(url, start, end, out_file):
+    """
+    Download a segment from YouTube using yt-dlp.
+    Creates a fresh YoutubeDL instance per segment to avoid options mutation issues.
+    """
+    ydl_opts = {
+        "format": "(bestvideo[vcodec^=av01]/bestvideo[vcodec^=vp9]/bestvideo)+bestaudio/best",
+        "outtmpl": out_file,
+        "download_ranges": download_range_func(None, [(start, end)]),
+        "force_keyframes_at_cuts": True,
+        "quiet": True,
+        "no_warnings": True,
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.download([url])
+
+
+def resolve_downloaded_filename(base_path):
+    """
+    yt-dlp may save with a different extension depending on selected format.
+    Try a few common ones.
+    """
+    if os.path.exists(base_path):
+        return base_path
+    for ext in [".mp4", ".mkv", ".webm"]:
+        if os.path.exists(base_path + ext):
+            return base_path + ext
+    return None
+
+
+def execute_video_processing(st, segment_path, system_prompt, user_prompt, temperature,
+                            seconds_per_frame, resize, save_frames):
+    st.write(f"Video: {os.path.basename(segment_path)}")
     st.video(segment_path)
 
-    with st.spinner(f"Analyzing video segment: {segment_path}"):
-        # Extract 1 frame per second. Adjust the `seconds_per_frame` parameter to change the sampling rate
-        with st.spinner(f"Extracting frames..."):
-            start_time = time.time()
-            if save_frames:
-                output_dir = 'frames'
-            else:
-                output_dir = ''
-            base64frames = process_video(segment_path, seconds_per_frame=seconds_per_frame, resize=resize, output_dir=output_dir, temperature=temperature)
-            end_time = time.time()
-            print(f'\t>>>> Frames extraction took {(end_time - start_time):.3f} seconds <<<<')
-            ### st.write(f'Extracted {len(base64frames)} frames in {(end_time - start_time):.3f} seconds')
+    with st.spinner(f"Analyzing: {os.path.basename(segment_path)}"):
+        # Extract frames
+        frames_dir = "frames" if save_frames else None
+        t0 = time.time()
+        base64_frames = process_video(
+            segment_path,
+            seconds_per_frame=seconds_per_frame,
+            resize=resize,
+            output_dir=frames_dir
+        )
+        t1 = time.time()
 
-        # Extract the transcription of the audio
-        if audio_transcription:
-            msg = f'Analyzing frames and audio with {aoai_model_name}...'
-            with st.spinner(f"Transcribing audio from video file..."):
-                start_time = time.time()
-                transcription = process_audio(segment_path)
-                end_time = time.time()
-            ### st.write(f'Transcription finished in {(end_time - start_time):.3f} seconds')
-            print(f'Transcription: [{transcription}]')
-            if show_transcription:
-                st.markdown(f"**Transcription**: {transcription}", unsafe_allow_html=True)
-            print(f'\t>>>> Audio transcription took {(end_time - start_time):.3f} seconds <<<<')
-        else:
-            msg = f'Analyzing frames with {aoai_model_name}...'
-            transcription = ''
-        # Analyze the video frames and the audio transcription with GPT-4o
-        with st.spinner(msg):
-            start_time = time.time()
-            analysis = analyze_video(base64frames, system_prompt, user_prompt, transcription, temperature)
-            end_time = time.time()
-        print(f'\t>>>> Analysis with {aoai_model_name} took {(end_time - start_time):.3f} seconds <<<<')
+        st.caption(f"Extracted {len(base64_frames)} frames in {t1 - t0:.2f}s")
 
-    ### st.write(f"**Analysis of segment {segment_path}** ({(end_time - start_time):.3f} seconds)")
-    end_time = time.time()
-    print(f'\t>>>> {(end_time - start_time):.6f} seconds <<<<')
-    st.success("Analysis completed.")
+        # Analyze frames with GPT-4o
+        t2 = time.time()
+        analysis = analyze_video(
+            base64_frames=base64_frames,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            max_tokens=2048
+        )
+        t3 = time.time()
 
+        st.caption(f"Analysis time: {t3 - t2:.2f}s")
+
+    st.success("Done.")
     return analysis
 
-# Streamlit User Interface
+
+# -------------------------
+# Streamlit UI
+# -------------------------
 st.set_page_config(
-    page_title="Video Analysis with GPT-4o",
+    page_title="Video Analysis with GPT-4o (No Audio)",
     layout="centered",
     initial_sidebar_state="auto",
 )
-st.image("microsoft.png", width=100)
-st.title('Video Analysis with GPT-4o')
+
+st.title("Video Analysis with GPT-4o (No Audio)")
 
 with st.sidebar:
-    file_or_url = st.selectbox("Video source:", ["File", "URL"], index=0, help="Select the source, file or url")
-    # file_or_url = "File"
+    file_or_url = st.selectbox("Video source:", ["File", "URL"], index=0)
+
     initial_split = 0
+    continuous_transmission = False
     if file_or_url == "URL":
-        continuous_transmision = st.checkbox('Continuous transmission', False, help="Video of a continuous transmission")
-        if continuous_transmision:
+        continuous_transmission = st.checkbox("Continuous transmission", False)
+        if continuous_transmission:
             initial_split = SEGMENT_DURATION
-        
-    audio_transcription = st.checkbox('Transcribe audio', True, help="Extract the audio transcription and use in the analysis or not")
-    if audio_transcription:
-        show_transcription = st.checkbox('Show audio transcription', True, help="Present the audio transcription or not")
-    seconds_split = st.number_input('Number of seconds to split the video', initial_split, help="The video will be processed in smaller segments based on the number of seconds specified in this field. (0 to not split)")
-    seconds_per_frame = float(st.text_input('Number of seconds per frame', SECONDS_PER_FRAME, help="The frames will be extracted every number of seconds specified in the field. It can be a decimal number, like 0.5, to extract a frame every half of second."))
-    resize = st.number_input("Frames resizing ratio", 0, help="The size of the images will be reduced in proportion to this number while maintaining the height/width ratio. This reduction is useful for improving latency and reducing token consumption (0 to not resize)")
-    save_frames = st.checkbox('Save the frames to the folder "frames"', False)
-    temperature = float(st.number_input('Temperature for the model', DEFAULT_TEMPERATURE))
-    system_prompt = st.text_area('System Prompt', system_prompt)
-    user_prompt = st.text_area('User Prompt', USER_PROMPT)
 
-# Prepare the segment directory
-output_dir = "segments"
-os.makedirs(output_dir, exist_ok=True)
+    seconds_split = st.number_input(
+        "Seconds to split the video (0 = no split)",
+        value=int(initial_split),
+        min_value=0
+    )
 
-# Prepare the video directory
+    seconds_per_frame = float(st.text_input(
+        "Seconds per frame (e.g., 1 or 0.5)",
+        value=str(SECONDS_PER_FRAME)
+    ))
+
+    resize = st.number_input(
+        "Frame resize ratio (0 = no resize, 2 = half size)",
+        value=int(RESIZE_OF_FRAMES),
+        min_value=0
+    )
+
+    save_frames = st.checkbox('Save frames to folder "frames"', False)
+
+    temperature = float(st.number_input("Temperature", value=float(DEFAULT_TEMPERATURE)))
+
+    system_prompt = st.text_area("System Prompt", value=system_prompt_env, height=140)
+    user_prompt = st.text_area("User Prompt", value=USER_PROMPT_DEFAULT, height=60)
+
+
+# Prepare folders
+segments_dir = "segments"
 video_dir = "video"
+os.makedirs(segments_dir, exist_ok=True)
 os.makedirs(video_dir, exist_ok=True)
 
-# Video file or Video URL
-if file_or_url == 'File':
-    video_file = st.file_uploader("Upload a video file", type=["mp4", "avi", "mov"])
+# Input
+if file_or_url == "File":
+    video_file = st.file_uploader("Upload a video file", type=["mp4", "avi", "mov", "mkv", "webm"])
 else:
-    url = st.text_area("Enter the URL:", value='https://www.youtube.com/watch?v=Y6kHpAeIr4c', height=10)
+    url = st.text_area("Enter the URL:", value="https://www.youtube.com/watch?v=Y6kHpAeIr4c", height=50)
 
-# Analyze the video when the button is pressed
-if st.button("Analyze video", use_container_width=True, type='primary'):
 
-    # Show parameters:
-    print(f"PARAMETERS:")
-    print(f"file_or_url: {file_or_url}, audio_transcription: {audio_transcription}, seconds to split: {seconds_split}")
-    print(f"seconds_per_frame: {seconds_per_frame}, resize ratio: {resize}, save_frames: {save_frames}, temperature: {temperature}")
+# Run
+if st.button("Analyze video", use_container_width=True, type="primary"):
 
-    if file_or_url == 'URL': # Process Youtube video
-        st.write(f'Analyzing video from URL {url}...')
-        
-        ydl_opts = {
-                'format': '(bestvideo[vcodec^=av01]/bestvideo[vcodec^=vp9]/bestvideo)+bestaudio/best',
-                # 'outtmpl': os.path.join(video_dir, 'full_video.%(ext)s'),
-                'outtmpl': 'segment_%(start)s.mp4',
-                'force_keyframes_at_cuts': True,
-        }
-        ydl = yt_dlp.YoutubeDL(ydl_opts)
-        if continuous_transmision == False:
-            info_dict = ydl.extract_info(url, download=False)
-            video_duration = int(info_dict.get('duration', 0))  # Convert to int
+    if file_or_url == "URL":
+        st.write(f"Analyzing URL: {url}")
 
-            if seconds_split == 0:
-                segment_duration = video_duration
-            else:
-                segment_duration = int(seconds_split)  # Convert to int
+        # Determine video duration
+        with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+            info = ydl.extract_info(url, download=False)
+
+        video_duration = int(info.get("duration", 0))
+
+        # Continuous transmission mode: treat as long stream
+        if continuous_transmission:
+            video_duration = 48 * 60 * 60  # 48 hours (your choice)
+
+        # Segment duration
+        if seconds_split == 0:
+            segment_duration = 180 if continuous_transmission else max(1, video_duration)
         else:
-            video_duration = int(48 * 60 * 60)  # Convert to int
-
-            if seconds_split == 0:
-                segment_duration = 180  # 3 minutes
-            else:
-                segment_duration = int(seconds_split)  # Convert to int
+            segment_duration = int(seconds_split)
 
         for start in range(0, video_duration, segment_duration):
-            end = start + segment_duration
-            filename = f'segments/segment_{start}-{end}.mp4'
-            with st.spinner(f"Downloading video from second {start} to {end}..."):
-                # ydl_opts['outtmpl'] = filename
-                # ydl_opts['download_ranges'] = [(start, end)]
-                ydl_opts['outtmpl']['default'] = filename
-                ydl_opts['download_ranges'] = download_range_func(None, [(start, end)])
+            end = min(start + segment_duration, video_duration)
+            base_name = os.path.join(segments_dir, f"segment_{start}-{end}")
 
-                print(f'Updated ydl_opts: {ydl_opts}')
-                print(f'start: {start}, video_duration: {video_duration}, segment_duration: {segment_duration}')
+            with st.spinner(f"Downloading segment {start}-{end} seconds..."):
                 try:
-                    ydl.download([url])
-                    print(f"Downloaded segment: {filename}")
-                except Exception as e:
-                    print(f"Error downloading segment: {e}")
+                    download_youtube_segment(url, start, end, base_name + ".mp4")
+                except Exception as ex:
+                    st.error(f"Download error: {ex}")
                     break
 
-            if os.path.exists(filename): # ext .mp4
-                segment_path = filename
-            else:
-                segment_path = filename + '.mkv'
-                if not os.path.exists(segment_path):
-                    segment_path = filename + '.webm'
+            segment_path = resolve_downloaded_filename(base_name)
+            if not segment_path:
+                st.error("Could not find the downloaded segment file.")
+                break
 
-            print(f"Segment downloaded: {segment_path}")
+            analysis = execute_video_processing(
+                st,
+                segment_path=segment_path,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                seconds_per_frame=seconds_per_frame,
+                resize=resize,
+                save_frames=save_frames
+            )
 
-            # Process the video segment
-            analysis = execute_video_processing(st, segment_path, system_prompt, user_prompt, temperature)
-            st.markdown(f"**Description**: {analysis}", unsafe_allow_html=True)
-            #st.write(f"{analysis}")
+            st.markdown(f"### Description\n{analysis}")
 
-            # Example detecting an event
-            event="electric guitar"
-            if event in analysis:
-                st.write(f'**Detected event "{event}" in segment {segment_path}**')
-            
-            # Delete the video segment
-            os.remove(segment_path)
-            print(f"Deleted segment: {segment_path}")
+            # Optional: delete segment to save space
+            try:
+                os.remove(segment_path)
+            except:
+                pass
 
-    else: # Process the video file
-        if video_file is not None:
+    else:
+        if video_file is None:
+            st.warning("Please upload a video file.")
+        else:
             os.makedirs("temp", exist_ok=True)
             video_path = os.path.join("temp", video_file.name)
-        try:
-            with open(video_path, "wb") as f:
-                f.write(video_file.getbuffer())
-            print(f"Uploaded video file: {video_path}")
 
-            # Splitting video in segment of N seconds (if seconds is 0 it will not split the video)
-            for segment_path in split_video(video_path, output_dir, seconds_split):
-                print(f"Processing segment: {segment_path}")
-                # Process the video segment
-                analysis = execute_video_processing(st, segment_path, system_prompt, user_prompt, temperature)
-                st.write(f"{analysis}")
+            try:
+                with open(video_path, "wb") as f:
+                    f.write(video_file.getbuffer())
 
-                # Delete the video segment
-                os.remove(segment_path)
-                print(f"Deleted segment: {segment_path}")
+                # Split and process
+                for segment_path in split_video(video_path, segments_dir, seconds_split):
+                    analysis = execute_video_processing(
+                        st,
+                        segment_path=segment_path,
+                        system_prompt=system_prompt,
+                        user_prompt=user_prompt,
+                        temperature=temperature,
+                        seconds_per_frame=seconds_per_frame,
+                        resize=resize,
+                        save_frames=save_frames
+                    )
 
-        except Exception as ex:
-            print(f'ERROR: {ex}')
-            st.write(f'ERROR: {ex}')
+                    st.markdown(f"### Description\n{analysis}")
+
+                    # Optional: delete segment
+                    try:
+                        os.remove(segment_path)
+                    except:
+                        pass
+
+            except Exception as ex:
+                st.error(f"ERROR: {ex}")
